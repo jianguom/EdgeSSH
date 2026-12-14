@@ -1,3 +1,4 @@
+export const KEX_ALGORITHM_MLKEM768X25519_SHA256 = 'mlkem768x25519-sha256';
 export const KEX_ALGORITHM_CURVE25519_SHA256 = 'curve25519-sha256';
 export const KEX_ALGORITHM_ECDH_NISTP256 = 'ecdh-sha2-nistp256';
 
@@ -15,6 +16,8 @@ export const SUPPORTED_ENCRYPTION_ALGORITHMS = [
 ];
 
 export const SUPPORTED_MAC_ALGORITHMS = [
+  'hmac-sha2-512-etm@openssh.com',
+  'hmac-sha2-256-etm@openssh.com',
   'hmac-sha2-256',
   'hmac-sha2-512',
 ];
@@ -28,6 +31,7 @@ export interface CipherSpec {
 }
 
 export interface MacSpec {
+  etm: boolean;
   length: number;
   keyLength: number;
 }
@@ -41,9 +45,11 @@ const CIPHER_SPECS: Record<string, CipherSpec> = {
 };
 
 const MAC_SPECS: Record<string, MacSpec> = {
-  none: { length: 0, keyLength: 32 },
-  'hmac-sha2-256': { length: 32, keyLength: 32 },
-  'hmac-sha2-512': { length: 64, keyLength: 64 },
+  'hmac-sha2-512-etm@openssh.com': { etm: true, length: 64, keyLength: 64 },
+  'hmac-sha2-256-etm@openssh.com': { etm: true, length: 32, keyLength: 32 },
+  none: { etm: false, length: 0, keyLength: 32 },
+  'hmac-sha2-256': { etm: false, length: 32, keyLength: 32 },
+  'hmac-sha2-512': { etm: false, length: 64, keyLength: 64 },
 };
 
 export function isCurve25519KEXAlgorithm(algorithm: string): boolean {
