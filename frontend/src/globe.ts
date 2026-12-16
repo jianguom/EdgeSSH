@@ -20,23 +20,20 @@ export class HostGlobe {
   private frame = 0;
   private last = 0;
   private active = false;
-  private paused = false;
+  private forced = false;
   private dragging = false;
   private pointerX = 0;
   private size = 0;
   private readonly resize: ResizeObserver;
-  private readonly orange: string;
-  private readonly grid: string;
-  private readonly paper: string;
+  private accent = '';
+  private grid = '';
+  private paper = '';
 
   constructor(private readonly root: HTMLElement, private readonly connect: (host: CloudHost) => void) {
     this.context = this.canvas.getContext('2d')!;
     this.canvas.setAttribute('aria-hidden', 'true');
     root.append(this.canvas);
-    const style = getComputedStyle(root);
-    this.orange = style.getPropertyValue('--home-accent').trim();
-    this.grid = style.getPropertyValue('--home-line').trim();
-    this.paper = style.getPropertyValue('--home-surface').trim();
+    this.refreshColors();
     // 复用 Mappo 的真实陆地掩码；一次预计算坐标，旋转时不再遍历地理数据。
     for (let lat = -82; lat <= 84; lat += 1.8) {
       const step = 1.8 / Math.max(0.2, Math.cos(lat * Math.PI / 180));
@@ -62,12 +59,16 @@ export class HostGlobe {
     const release = () => { this.dragging = false; };
     this.canvas.addEventListener('pointerup', release);
     this.canvas.addEventListener('pointercancel', release);
-    root.addEventListener('pointerenter', () => { this.paused = true; });
-    root.addEventListener('pointerleave', () => { this.paused = false; });
-    root.addEventListener('focusin', () => { this.paused = true; });
-    root.addEventListener('focusout', () => { this.paused = false; });
     document.addEventListener('visibilitychange', () => this.schedule());
     this.motion.addEventListener('change', () => this.schedule());
+  }
+
+  refreshColors(): void {
+    const style = getComputedStyle(this.root);
+    this.accent = style.getPropertyValue('--home-accent').trim();
+    this.grid = style.getPropertyValue('--home-line').trim();
+    this.paper = style.getPropertyValue('--home-surface').trim();
+    this.draw();
   }
 
   setHosts(hosts: CloudHost[]): void {
@@ -89,13 +90,16 @@ export class HostGlobe {
     this.draw();
   }
 
-  setActive(active: boolean): void { this.active = active; this.schedule(); }
-  setPaused(paused: boolean): void { this.active = !paused; this.schedule(); }
+  setActive(active: boolean, forced = false): void {
+    this.active = active;
+    this.forced = forced;
+    this.schedule();
+  }
 
   private schedule(): void {
     cancelAnimationFrame(this.frame);
     this.last = 0;
-    if (this.active && !document.hidden && !this.motion.matches) this.frame = requestAnimationFrame(this.tick);
+    if (this.active && !document.hidden && (this.forced || !this.motion.matches)) this.frame = requestAnimationFrame(this.tick);
     else this.draw();
   }
 
@@ -103,7 +107,9 @@ export class HostGlobe {
     if (this.last && time - this.last < 32) { this.frame = requestAnimationFrame(this.tick); return; }
     const delta = this.last ? Math.min(time - this.last, 100) : 0;
     this.last = time;
-    if (!this.paused && !this.dragging) this.angle += delta * AUTO_ROTATION_SPEED;
+    // 强制旋转时可在画布上继续转动，但要让鼠标或键盘选中的主机停在原位。
+    const hovering = this.root.matches(':hover') && !(this.forced && this.canvas.matches(':hover'));
+    if (!hovering && !this.dragging && !this.root.matches(':focus-within')) this.angle += delta * AUTO_ROTATION_SPEED;
     this.draw();
     this.frame = requestAnimationFrame(this.tick);
   };
@@ -135,7 +141,7 @@ export class HostGlobe {
     ctx.globalAlpha = 0.7;
     for (let lat = -60; lat <= 60; lat += 30) drawLine(Array.from({ length: 121 }, (_, i) => sphere(lat, i * 3 - 180)));
     for (let lon = -180; lon < 180; lon += 30) drawLine(Array.from({ length: 61 }, (_, i) => sphere(i * 3 - 90, lon)));
-    ctx.fillStyle = this.orange;
+    ctx.fillStyle = this.accent;
     for (const point of this.points) {
       const [x, y, z] = this.project(point);
       if (z < 0) continue;

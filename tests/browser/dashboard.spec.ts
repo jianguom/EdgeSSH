@@ -3,7 +3,8 @@ import { test, expect, type Page } from '@playwright/test';
 const host = {
   id: 'alpha', name: 'Tokyo production', host: '192.0.2.10', port: 2222, username: 'deploy',
   group: '生产环境', authMethod: 'publickey', initialCommand: 'tmux attach', termType: 'xterm-256color',
-  encoding: 'utf-8', fingerprint: `SHA256:${'A'.repeat(43)}`, location: null, system: null,
+  encoding: 'utf-8', fingerprint: `SHA256:${'A'.repeat(43)}`, system: null,
+  location: { countryCode: 'JP', country: 'Japan', city: 'Tokyo', latitude: 35.68, longitude: 139.69 },
   hasCredential: true, updatedAt: Date.now(),
 };
 
@@ -17,6 +18,49 @@ async function dashboardFixture(page: Page) {
     return route.fulfill({ json: {} });
   });
   await page.goto('/');
+}
+
+for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+  test(`地球旋转按钮循环并遵循系统偏好：${reducedMotion}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion });
+    await dashboardFixture(page);
+    const button = page.locator('#pause-globe');
+    const canvas = page.locator('#host-globe canvas');
+    await expect(canvas).toBeVisible();
+    await button.scrollIntoViewIfNeeded();
+    const snapshot = () => canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL());
+    const checkMotion = async (moving: boolean) => {
+      const before = await snapshot();
+      if (moving) {
+        await expect.poll(async () => (await snapshot()) !== before).toBe(true);
+      } else {
+        // 跨多帧比较，防止暂停后调度器又启动旋转。
+        await page.waitForTimeout(250);
+        expect(await snapshot()).toBe(before);
+      }
+    };
+    await expect(button).toHaveText('暂停旋转');
+    await checkMotion(reducedMotion === 'no-preference');
+    await button.click();
+    await expect(button).toHaveText('继续旋转');
+    await checkMotion(false);
+    await button.click();
+    await expect(button).toHaveText('强制旋转');
+    await checkMotion(reducedMotion === 'no-preference');
+    await button.click();
+    await expect(button).toHaveText('暂停旋转');
+    await canvas.hover();
+    await checkMotion(true);
+    const marker = page.locator('.globe-marker');
+    await marker.focus();
+    await checkMotion(false);
+    await expect(marker).toBeFocused();
+    await button.focus();
+    await checkMotion(true);
+    await button.click();
+    await expect(button).toHaveText('继续旋转');
+    await checkMotion(false);
+  });
 }
 
 test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机', async ({ page }) => {
@@ -65,4 +109,43 @@ test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => 
   await expect(editor).toBeHidden();
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   await expect(editor).toBeVisible();
+});
+
+test('未选首页配色时沿用浅色终端偏好，手动选择后独立记忆', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('workers-webssh.theme', 'light'));
+  await dashboardFixture(page);
+  const body = page.locator('body');
+  await expect(body).toHaveAttribute('data-dashboard-palette', 'white');
+  await page.locator('#dashboard-theme').click();
+  await page.reload();
+  await expect(body).toHaveAttribute('data-dashboard-palette', 'mint');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+});
+
+test('首页图标循环切换配色，暂停的地球也同步更新，刷新后保留选择', async ({ page }) => {
+  await dashboardFixture(page);
+  const toggle = page.getByRole('button', { name: '切换首页配色' });
+  const canvas = page.locator('#host-globe canvas');
+  const terminalTheme = await page.locator('html').getAttribute('data-theme');
+  const background = () => page.locator('#dashboard').evaluate(el => getComputedStyle(el).backgroundColor);
+  const globe = () => canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL());
+  await expect(toggle).toHaveText('');
+  await expect(canvas).toBeVisible();
+  expect(await background()).toBe('rgb(8, 11, 16)');
+  await page.locator('#pause-globe').click();
+  const before = await globe();
+  await toggle.click();
+  expect(await background()).toBe('rgb(16, 16, 17)');
+  expect(await globe()).not.toBe(before);
+  await expect(page.locator('#pause-globe')).toHaveAttribute('aria-pressed', 'true');
+  await toggle.click();
+  await page.reload();
+  await expect(toggle).toBeVisible();
+  expect(await background()).toBe('rgb(9, 15, 30)');
+  await toggle.click();
+  expect(await background()).toBe('rgb(250, 251, 253)');
+  await toggle.click();
+  expect(await background()).toBe('rgb(8, 11, 16)');
+  expect(await page.locator('html').getAttribute('data-theme')).toBe(terminalTheme);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
