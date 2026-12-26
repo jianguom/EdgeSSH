@@ -1,4 +1,4 @@
-import type { ForwardChannel } from './channel.ts';
+import type { SSHChannelStream as ForwardChannel } from '../ssh/channel-stream.ts';
 import { PREVIEW_COOKIE, PREVIEW_PREFIX } from './security.ts';
 import { mountURL, mountCookie, mountCSS, mountSrcset, upstreamCookies, RUNTIME_PATH } from './mount.ts';
 import { readBoundedText } from './body.ts';

@@ -251,6 +251,49 @@ test('DO 只按票据工作区解密密钥并交给既有 SSH 会话', async (co
   assert.equal(configs[0].privateKey, (await readKeychainKey(f.env, 'owner', key.id)).privateKey);
 });
 
+test('ProxyJump 按工作区取跳板密钥，只打开一次公网 TCP，目标不出公网 DNS 或定位', async t => {
+  const f = fixture(); t.after(() => f.sqlite.close());
+  const key = await f.create();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected network request'); });
+  const jumpHostId = crypto.randomUUID();
+  const jump = { host: '8.8.8.8', port: 2222, username: 'jump', authMethod: 'publickey', keychainId: key.id,
+    fingerprint: 'SHA256:' + 'A'.repeat(43), location: { country: 'Test' } };
+  f.sqlite.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run(jumpHostId, 'owner',
+    await encryptHost(jump, f.env.ENCRYPTION_KEY, 'owner', jumpHostId), 1);
+  const route = async (method: string, path: string, body?: unknown) => hostsRoute(new Request('https://example.com' + path, {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }), f.env, 'owner', path);
+  const target = { host: 'db.corp.internal', port: 22, username: 'root', authMethod: 'password', password: 'local', jumpHostId };
+  const { host } = await (await route('POST', '/api/hosts', target)).json();
+  assert.equal(host.jumpHostId, jumpHostId);
+  assert.equal(host.location, null);
+  assert.equal(host.password, undefined);
+  const path = '/api/hosts/' + host.id;
+  await route('GET', '/api/hosts');
+  await assert.rejects(route('POST', path + '/location'), /公网定位/);
+  await assert.rejects(route('POST', path + '/credentials', {}), /更新客户端/);
+  assert.deepEqual(await (await route('POST', path + '/credentials', { jumpHostId })).json(), { password: 'local' });
+  await assert.rejects(route('DELETE', '/api/hosts/' + jumpHostId), /仍被用作跳板/);
+  await assert.rejects(route('POST', '/api/hosts', { ...target, jumpHostId: host.id }), /直连跳板/);
+  await assert.rejects(route('PUT', path, { ...target, jumpHostId: host.id }), /自身/);
+  const configs: any[] = [];
+  t.mock.method(SSHSession.prototype, 'start', async function(this: any) { configs.push(this.config); });
+  const sockets: any[] = [];
+  for (const [account, pin] of [['owner', jump.fingerprint], ['other', jump.fingerprint], ['owner', 'SHA256:' + 'B'.repeat(43)]]) {
+    const object = new SSHSessionDO({ getWebSockets: () => [], storage: { get: async () => account } }, f.env);
+    object.openVerifiedAddress = async (addresses: string[], port: number) => { sockets.push({ addresses, port }); return {}; };
+    const messages: any[] = [];
+    const ws = { readyState: WebSocket.OPEN, deserializeAttachment: () => ({ role: 'main', phase: 'waiting' }),
+      serializeAttachment() {}, send: (message: string) => messages.push(JSON.parse(message)), close() {} };
+    await object.webSocketMessage(ws, JSON.stringify({ type: 'connect', ...target, jumpFingerprint: pin }));
+    if (account !== 'owner' || pin !== jump.fingerprint) assert.equal(messages.at(-1).retryable, false);
+  }
+  assert.deepEqual(sockets, [{ addresses: [jump.host], port: jump.port }]);
+  assert.equal(configs[0].jumpHosts[0].privateKey, (await readKeychainKey(f.env, 'owner', key.id)).privateKey);
+  assert.equal(configs[0].password, target.password);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 /** 导出走的是 action 路径，fixture 里的 request 助手不带 action，这里自己拼。 */
 async function exportKey(env: any, id: string) {
   const path = `/api/keychain/${id}/private-key`;

@@ -21,6 +21,7 @@ export interface CloudHost {
   username: string;
   authMethod: 'password' | 'publickey';
   keychainId?: string;
+  jumpHostId?: string;
   initialCommand: string;
   termType: string;
   encoding: string;
@@ -60,7 +61,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
 }
 
 export const listHosts = async (): Promise<CloudHost[]> => (await api<{ hosts: CloudHost[] }>('/api/hosts')).hosts;
-export const hostCredentials = (id: string): Promise<Credentials> => api(`/api/hosts/${id}/credentials`, 'POST');
+export const hostCredentials = (id: string, jumpHostId?: string): Promise<Credentials> =>
+  api(`/api/hosts/${id}/credentials`, 'POST', jumpHostId ? { jumpHostId } : undefined);
 export const refreshHostLocation = async (id: string): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/location`, 'POST')).host;
 export const updateHostSystem = async (id: string, system: HostSystemInfo): Promise<CloudHost> =>

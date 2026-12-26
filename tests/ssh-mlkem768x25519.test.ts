@@ -32,7 +32,7 @@ test('a malformed negotiated hybrid reply disconnects without restarting or send
     } }),
     close: async () => {},
   }, { timeoutMs: 1000, username: 'test', password: 'never-send-this' });
-  await session.start();
+  await assert.rejects(session.start(), { name: 'SSHKeyExchangeError' });
   await closed;
   assert.deepEqual(payloads.map((p) => p[0]), [20, 30, 1]);
   assert.equal(readUint32(payloads[1], 1), 1216);

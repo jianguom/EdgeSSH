@@ -1,4 +1,4 @@
-import { parseConnectMessage, type Env } from '../types';
+import { parseConnectMessage, type Env, type SSHJumpHost } from '../types';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost, type HostLocation } from './location';
@@ -15,6 +15,7 @@ export interface HostPayload {
   password?: string;
   privateKey?: string;
   keychainId?: string;
+  jumpHostId?: string;
   keyPassphrase?: string;
   initialCommand: string;
   termType: string;
@@ -35,8 +36,27 @@ function metadata(id: string, payload: HostPayload, updatedAt: number) {
 }
 
 async function refreshLocation(payload: HostPayload): Promise<void> {
+  if (payload.jumpHostId) throw new APIError('经跳板连接的主机不使用公网定位。');
   payload.location = await locateHost(payload.host);
   payload.locationCheckedAt = Date.now();
+}
+
+/** 跳板凭据只在票据所属工作区内解密，目标记录不复制凭据，也不递归解析跳板。 */
+export async function readJumpHost(env: Env, accountId: string, id: string): Promise<SSHJumpHost> {
+  const row = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
+    .bind(id, accountId).first<HostRow>();
+  if (!row) throw new APIError('跳板机不存在，请重新选择。', 404);
+  const jump = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
+  if (jump.jumpHostId || !jump.fingerprint) throw new APIError('请选择已保存指纹的直连跳板机。');
+  const { host, port, username, authMethod, password, privateKey, keychainId, keyPassphrase } = jump;
+  return { host, port, username, authMethod, password, privateKey, keychainId, keyPassphrase, expectedFingerprint: jump.fingerprint };
+}
+
+async function assertNotUsedAsJump(env: Env, accountId: string, id: string): Promise<void> {
+  const rows = await env.DB.prepare('SELECT id, encrypted_payload FROM hosts WHERE account_id = ?').bind(accountId).all<HostRow>();
+  const refs = await Promise.all(rows.results.map(row =>
+    decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id)));
+  if (refs.some(host => host.jumpHostId === id)) throw new APIError('该主机仍被用作跳板，请先修改关联主机。', 409);
 }
 
 function text(body: Record<string, unknown>, key: string, max: number, fallback = ''): string {
@@ -72,11 +92,14 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     ? ((typeof body.keyPassphrase === 'string' ? body.keyPassphrase : sameCredential ? previous?.keyPassphrase : undefined) || undefined)
     : undefined;
   let connection;
+  // 旧版编辑器没有此字段，不能因缺省值把内网域名改为直连。显式空字符串才清除跳板。
+  const jumpHostId = body.jumpHostId === undefined ? previous?.jumpHostId : body.jumpHostId;
   try {
     connection = parseConnectMessage({
       type: 'connect', host: body.host, port: body.port, username: body.username, authMethod, ...credential,
       ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
       term: body.termType, expectedFingerprint: body.fingerprint || undefined,
+      ...(jumpHostId !== undefined && jumpHostId !== '' ? { jumpHostId } : {}),
     });
   } catch { throw new APIError('请检查主机地址、端口、用户名、凭据和指纹格式。'); }
   if (connection.port === 25) throw new APIError('不支持端口 25。');
@@ -87,12 +110,12 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     group: text(body, 'group', 40, '个人').trim() || '个人',
     host: connection.host, port: connection.port, username: connection.username,
     authMethod: connection.authMethod, password: connection.password, privateKey: connection.privateKey,
-    keychainId: connection.keychainId,
+    keychainId: connection.keychainId, jumpHostId: connection.jumpHostId,
     keyPassphrase: connection.keyPassphrase,
     initialCommand: text(body, 'initialCommand', 4096), termType: connection.term,
-    encoding, fingerprint: connection.expectedFingerprint ?? '', location: previous?.location ?? null,
-    locationCheckedAt: previous?.locationCheckedAt,
-    system: previous?.host === connection.host ? previous.system ?? null : null,
+    encoding, fingerprint: connection.expectedFingerprint ?? '', location: connection.jumpHostId ? null : previous?.location ?? null,
+    locationCheckedAt: connection.jumpHostId ? undefined : previous?.locationCheckedAt,
+    system: previous?.host === connection.host && previous.jumpHostId === connection.jumpHostId ? previous.system ?? null : null,
   };
 }
 
@@ -107,7 +130,7 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
       row, payload: await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id),
     })));
     const retryBefore = Date.now() - LOCATION_RETRY_MS;
-    const stale = records.filter(({ payload }) => !payload.location && (payload.locationCheckedAt ?? 0) < retryBefore)
+    const stale = records.filter(({ payload }) => !payload.jumpHostId && !payload.location && (payload.locationCheckedAt ?? 0) < retryBefore)
       .slice(0, LOCATION_REFRESH_BATCH);
     if (stale.length) {
       // 每次列表最多回填少量旧记录，避免大账户刷新时同时发起过多外部查询。
@@ -115,8 +138,9 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
         await refreshLocation(payload);
         row.encrypted_payload = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, row.id);
       }));
-      await env.DB.batch(stale.map(({ row }) => env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ?')
-        .bind(row.encrypted_payload, row.id, accountId)));
+      // 定位请求期间用户可能已改用跳板，旧结果不能覆盖新路由。
+      await env.DB.batch(stale.map(({ row }) => env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
+        .bind(row.encrypted_payload, row.id, accountId, row.updated_at)));
     }
     return json({ hosts: records.map(({ row, payload }) => metadata(row.id, payload, row.updated_at)) });
   }
@@ -128,27 +152,25 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     if (!row) throw new APIError('主机不存在。', 404);
     previousRow = row;
     if (request.method === 'DELETE' && !action) {
+      await assertNotUsedAsJump(env, accountId, id);
       await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
       return json({ ok: true });
     }
     previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
     if (action === 'credentials' && request.method === 'POST') {
+      // 拒绝不认识跳板的旧客户端，避免后续按直连解析内部主机名。
+      if (previous.jumpHostId && (await readJSON(request)).jumpHostId !== previous.jumpHostId) {
+        throw new APIError('请更新客户端并刷新跳板配置。', 409);
+      }
       return json({ password: previous.password, privateKey: previous.privateKey, keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
-    if (action === 'location' && request.method === 'POST') {
-      await refreshLocation(previous);
+    if ((action === 'location' || action === 'system') && request.method === 'POST') {
+      if (action === 'location') await refreshLocation(previous);
+      else previous.system = systemInfo(await readJSON(request));
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
-      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ?')
-        .bind(encrypted, id, accountId).run();
-      if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
-      return json({ host: metadata(id, previous, previousRow.updated_at) });
-    }
-    if (action === 'system' && request.method === 'POST') {
-      previous.system = systemInfo(await readJSON(request));
-      const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
-      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ?')
-        .bind(encrypted, id, accountId).run();
-      if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
+      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
+        .bind(encrypted, id, accountId, previousRow.updated_at).run();
+      if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
       return json({ host: metadata(id, previous, previousRow.updated_at) });
     }
   }
@@ -156,7 +178,13 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
   const payload = validate(await readJSON(request), previous);
   if (payload.keychainId) await readKeychainKey(env, accountId, payload.keychainId);
   const hostId = id ?? crypto.randomUUID();
-  if (!previous || previous.host !== payload.host || !previous.location) {
+  if (id && previous?.fingerprint && !previous.jumpHostId && (payload.jumpHostId || !payload.fingerprint)) {
+    await assertNotUsedAsJump(env, accountId, id);
+  }
+  if (payload.jumpHostId) {
+    if (payload.jumpHostId === hostId) throw new APIError('不能选择主机自身作为跳板。');
+    await readJumpHost(env, accountId, payload.jumpHostId);
+  } else if (!previous || previous.host !== payload.host || !previous.location) {
     await refreshLocation(payload);
   }
   const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, hostId);

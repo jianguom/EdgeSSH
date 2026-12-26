@@ -2,6 +2,7 @@ import { api } from './cloud-api';
 
 export interface TestConnectionInput {
   host: string;
+  jumpHostId?: string;
   port: number;
   username: string;
   authMethod: 'password' | 'publickey';
@@ -89,6 +90,7 @@ export async function testConnection(
     type: 'connect',
     mode: 'forward',
     host: input.host,
+    jumpHostId: input.jumpHostId,
     port: input.port,
     username: input.username,
     authMethod: input.authMethod,
@@ -132,9 +134,13 @@ export async function testConnection(
           finish({ ok: false, message: '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
           return;
         }
-        // 测试只是核对，不会真正落下 shell；这里接受指纹以便握手继续，
-        // 并把真实指纹带回给调用方展示。
+        // 换跳板后同名目标可能是另一台机器，首次测试也必须在发送目标凭据前核对。
         if (message.trusted === false && message.fingerprint) {
+          if (input.jumpHostId && !input.fingerprint
+            && !confirm(`请核对跳板后的目标 ${input.host}:${input.port} 的指纹：\n${message.fingerprint}\n确认后将发送目标登录凭据。`)) {
+            finish({ ok: false, message: '已取消目标主机指纹确认。' });
+            return;
+          }
           socket.send(JSON.stringify({ type: 'host_key_decision', accept: true, fingerprint: message.fingerprint }));
         }
         return;

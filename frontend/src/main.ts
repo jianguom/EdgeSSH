@@ -3,6 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { createElement, Maximize, Minimize } from 'lucide';
 import { historyKey, historyLabel } from './history';
+import { fillJumpHosts, jumpName } from './jump-host';
 import { listHosts, hostCredentials, saveHost, removeHost, updateHostSystem, type CloudHost, type Credentials, type HostSystemInfo } from './cloud-api';
 import { Dashboard } from './dashboard';
 import { FilePage } from './file-page';
@@ -45,12 +46,14 @@ type HistoryMutation =
   | { kind: 'delete'; target: string };
 
 interface HistoryMutationResult {
+  savedId?: string;
   persisted: boolean;
   applied: boolean;
 }
 
 interface ConnectionConfig {
   type: 'connect';
+  jumpHostId?: string;
   host: string;
   port: number;
   username: string;
@@ -83,6 +86,7 @@ interface ServerMessage {
 }
 
 interface WSSHOptions {
+  jumpHostId?: string;
   hostname?: string;
   host?: string;
   port?: string | number;
@@ -261,6 +265,7 @@ const ui = {
   profileCount: element<HTMLElement>('profile-count'),
   form: element<HTMLFormElement>('connection-form'),
   profileId: element<HTMLInputElement>('profile-id'),
+  jumpHost: element<HTMLSelectElement>('jump-host'),
   host: element<HTMLInputElement>('host'),
   port: element<HTMLInputElement>('port'),
   username: element<HTMLInputElement>('username'),
@@ -429,6 +434,7 @@ let processManager: ProcessManager;
 let terminalTools: TerminalToolsController | undefined;
 let sshReconnectManager: WebSocketReconnectManager | null = null;
 let reconnectParams: {
+  jumpHostId?: string;
   host: string; port: number; username: string; authMethod: string;
   password?: string; privateKey?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
   term: string; encoding: string;
@@ -779,28 +785,28 @@ function applyTerminalTheme(): void {
   drawNetworkSparkline();
 }
 
-function passwordContext(profile: Pick<SavedProfile, 'host' | 'port' | 'username'>): string {
-  return historyKey(profile.host, profile.port, profile.username);
+function profileKey(profile: SavedProfile): string {
+  return profile.id || historyKey(profile.host, profile.port, profile.username, profile.jumpHostId);
 }
 
 async function loadProfiles(): Promise<SavedProfile[]> {
   const saved = await listHosts();
-  hostKeys = Object.fromEntries(saved.filter((host) => host.fingerprint).map((host) => [passwordContext(host), host.fingerprint]));
+  hostKeys = Object.fromEntries(saved.filter((host) => host.fingerprint).map((host) => [host.id, host.fingerprint]));
   return saved;
 }
 
 async function persistHistoryMutation(mutation: HistoryMutation): Promise<HistoryMutationResult> {
   try {
+    let savedId: string | undefined;
     if (mutation.kind === 'upsert') {
       const profile = mutation.profile;
-      const existing = profiles.find((host) => host.id === profile.id);
-      await saveHost(profile, existing?.id);
+      savedId = (await saveHost(profile, profile.id || undefined)).id;
     } else {
-      const profile = profiles.find((host) => passwordContext(host) === mutation.target);
+      const profile = profiles.find((host) => profileKey(host) === mutation.target);
       if (profile) await removeHost(profile.id);
     }
     profiles = await loadProfiles();
-    return { persisted: true, applied: true };
+    return { persisted: true, applied: true, savedId };
   } catch {
     return { persisted: false, applied: false };
   }
@@ -808,7 +814,7 @@ async function persistHistoryMutation(mutation: HistoryMutation): Promise<Histor
 
 async function replaceRememberedHostKey(target: string, fingerprint: string): Promise<void> {
   hostKeys[target] = fingerprint;
-  const profile = profiles.find((host) => passwordContext(host) === target);
+  const profile = profiles.find((host) => profileKey(host) === target);
   if (!profile) return;
   try {
     await saveHost({ ...profile, fingerprint }, profile.id);
@@ -880,8 +886,9 @@ function normalizeHost(host: string): string {
   return trimmed;
 }
 
-function targetKey(host = normalizeHost(ui.host.value), port = Number(ui.port.value), username = ui.username.value.trim()): string {
-  return historyKey(host, port, username);
+function targetKey(): string {
+  // 相同地址可属于不同的内网，临时连接也不能按地址反查并覆盖已保存的主机。
+  return ui.profileId.value || historyKey(normalizeHost(ui.host.value), Number(ui.port.value), ui.username.value.trim(), ui.jumpHost.value);
 }
 
 function targetLabel(host: string, port: number, username: string): string {
@@ -899,9 +906,10 @@ function readProfileFromForm(password: string): Promise<SavedProfile> {
   const host = normalizeHost(ui.host.value);
   const port = Number(ui.port.value);
   const username = ui.username.value.trim();
-  const existing = profiles.find((item) => targetKey(item.host, item.port, item.username) === targetKey(host, port, username));
+  const existing = profiles.find(item => item.id === ui.profileId.value);
   const profile: SavedProfile = {
-    id: existing?.id ?? crypto.randomUUID(),
+    id: existing?.id ?? '',
+    jumpHostId: ui.jumpHost.value || undefined,
     name: existing?.name ?? host,
     group: existing?.group ?? '个人',
     location: existing?.location ?? null,
@@ -963,7 +971,7 @@ function validateConnectForm(): string | null {
 
 async function applyProfile(profile: SavedProfile): Promise<void> {
   const loadGeneration = ++historyPasswordLoadGeneration;
-  const context = passwordContext(profile);
+  const context = profileKey(profile);
   clearCredentials();
   ui.profileId.value = profile.id;
   ui.host.value = profile.host;
@@ -972,7 +980,8 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
   ui.initialCommand.value = profile.initialCommand;
   ui.termType.value = profile.termType;
   ui.encoding.value = profile.encoding;
-  ui.fingerprint.value = profile.fingerprint || hostKeys[targetKey(profile.host, profile.port, profile.username)] || '';
+  fillJumpHosts(ui.jumpHost, profiles, profile.jumpHostId, profile.id, currentLanguage === 'en');
+  ui.fingerprint.value = profile.fingerprint || '';
   setAuthMethod(profile.keychainId ? 'keychain' : profile.authMethod);
   if (profile.keychainId) {
     fillKeychainSelect(ui.keychainId, keychain.keys, profile.keychainId);
@@ -984,7 +993,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
   renderProfiles();
   let credentials: Credentials;
   try {
-    credentials = await hostCredentials(profile.id);
+    credentials = await hostCredentials(profile.id, profile.jumpHostId);
   } catch (error) {
     if (loadGeneration === historyPasswordLoadGeneration) {
       historyPasswordLoading = false;
@@ -1014,6 +1023,7 @@ function clearForm(): void {
   ui.form.reset();
   clearCredentials();
   ui.profileId.value = '';
+  ui.jumpHost.value = '';
   ui.port.value = '22';
   ui.username.value = 'root';
   ui.termType.value = 'xterm-256color';
@@ -1040,8 +1050,8 @@ async function saveConnectedProfile(): Promise<void> {
   } catch {
     return;
   }
-  if (passwordContext(profile) !== operation.target || latestHistoryMutation.get(operation.target) !== mutation) return;
-  const key = targetKey(profile.host, profile.port, profile.username);
+  if (profileKey(profile) !== operation.target || latestHistoryMutation.get(operation.target) !== mutation) return;
+  const key = operation.target;
   const rememberedFingerprint = key === currentTargetKey && currentRememberedFingerprint
     ? currentRememberedFingerprint
     : hostKeys[key] || profile.fingerprint || '';
@@ -1060,8 +1070,10 @@ async function saveConnectedProfile(): Promise<void> {
     renderProfiles();
     throw new Error('History persistence failed');
   }
-  const retained = profiles.find((item) => passwordContext(item) === operation.target);
-  if (targetKey() === operation.target && retained) ui.profileId.value = retained.id;
+  if (result.savedId && operation.generation === connectGeneration) {
+    if (targetKey() === operation.target) ui.profileId.value = result.savedId;
+    currentTargetKey = result.savedId;
+  }
   renderProfiles();
   if (!result.applied) return;
   toast(bilingual('主机已加密保存至云端。', 'Host encrypted and saved to the cloud.'));
@@ -1070,7 +1082,7 @@ async function saveConnectedProfile(): Promise<void> {
 async function deleteProfile(id: string): Promise<void> {
   const removed = profiles.find((profile) => profile.id === id);
   if (!removed) return;
-  const target = passwordContext(removed);
+  const target = profileKey(removed);
   latestHistoryMutation.set(target, ++historyMutationSequence);
   const result = await persistHistoryMutation({ kind: 'delete', target });
   if (!result.persisted) {
@@ -1083,6 +1095,7 @@ async function deleteProfile(id: string): Promise<void> {
 }
 
 function renderProfiles(): void {
+  fillJumpHosts(ui.jumpHost, profiles, ui.jumpHost.value, ui.profileId.value, currentLanguage === 'en');
   dashboard?.setHosts(profiles);
   ui.profileList.replaceChildren();
   ui.profileCount.textContent = String(profiles.length);
@@ -1120,7 +1133,8 @@ function renderProfiles(): void {
     }
     const copy = document.createElement('span');
     copy.className = 'profile-copy';
-    const label = targetLabel(profile.host, profile.port, profile.username);
+    const label = targetLabel(profile.host, profile.port, profile.username)
+      + (profile.jumpHostId ? ' · via ' + jumpName(profiles, profile.jumpHostId) : '');
     const displayName = profile.name?.trim() || label;
     const name = document.createElement('strong');
     name.className = 'profile-name';
@@ -1166,9 +1180,11 @@ function readServerSystemInfo(value: unknown): HostSystemInfo | null {
   };
 }
 
-async function persistDetectedSystem(target: string, system: HostSystemInfo): Promise<void> {
+async function persistDetectedSystem(system: HostSystemInfo): Promise<void> {
+  const generation = connectGeneration;
   await profileSaveTask;
-  const profile = profiles.find((item) => passwordContext(item) === target);
+  if (generation !== connectGeneration) return;
+  const profile = profiles.find(item => item.id === currentTargetKey);
   if (!profile || JSON.stringify(profile.system) === JSON.stringify(system)) return;
   try {
     const updated = await updateHostSystem(profile.id, system);
@@ -1258,7 +1274,7 @@ function updateConnectionStatus(message: LocalizedMessage): void {
 function setState(state: ConnectionState, label?: string): void {
   connectionState = state;
   ui.fullscreenFiles.disabled = state !== 'connected';
-  const hostId = profiles.find((profile) => passwordContext(profile) === currentTargetKey)?.id ?? null;
+  const hostId = profiles.find((profile) => profileKey(profile) === currentTargetKey)?.id ?? null;
   filePage?.setConnection(state, hostId ?? undefined, currentTargetLabel);
   // 文件管理按主机 id 记住最后访问的目录；临时连接（无 id）不记录。
   fileManager?.setHostId(hostId);
@@ -1406,6 +1422,7 @@ function sendHostKeyDecision(accept: boolean): void {
   }));
   if (accept && ui.rememberHostKey.checked && currentTargetKey) {
     currentRememberedFingerprint = hostKey.fingerprint;
+    if (reconnectParams) reconnectParams.pinnedKey = hostKey.fingerprint;
     void replaceRememberedHostKey(currentTargetKey, hostKey.fingerprint);
     if (targetKey() === currentTargetKey) ui.fingerprint.value = hostKey.fingerprint;
   }
@@ -1503,7 +1520,7 @@ function handleServerMessage(message: ServerMessage): void {
     }
     const label = [system.name, system.version, system.architecture].filter(Boolean).join(' · ');
     event(bilingual(`已探测操作系统：${label}`, `Detected operating system: ${label}`), 'system');
-    void persistDetectedSystem(currentTargetKey, system);
+    void persistDetectedSystem(system);
     return;
   }
   if (type === 'sftp_attach') {
@@ -1719,6 +1736,7 @@ function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
       const config: ConnectionConfig = {
         type: 'connect',
         host: params.host,
+        jumpHostId: params.jumpHostId,
         port: params.port,
         username: params.username,
         authMethod: params.authMethod as AuthMethod,
@@ -1831,8 +1849,9 @@ async function connect(): Promise<void> {
   const host = normalizeHost(ui.host.value);
   const port = Number(ui.port.value);
   const username = ui.username.value.trim();
-  currentTargetKey = targetKey(host, port, username);
-  currentTargetLabel = targetLabel(host, port, username);
+  const jumpHostId = ui.jumpHost.value || undefined;
+  currentTargetKey = targetKey();
+  currentTargetLabel = targetLabel(host, port, username) + (jumpHostId ? ' · via ' + jumpName(profiles, jumpHostId) : '');
   setState('connecting');
   const pinnedKey = ui.fingerprint.value.trim() || hostKeys[currentTargetKey] || '';
   currentExpectedFingerprint = pinnedKey;
@@ -1876,7 +1895,7 @@ async function connect(): Promise<void> {
     activeSocket.binaryType = 'arraybuffer';
 
     // Persist connection parameters so the reconnect factory can reuse them.
-    reconnectParams = { host, port, username, authMethod: method, term, encoding: ui.encoding.value };
+    reconnectParams = { host, port, username, jumpHostId, authMethod: method, term, encoding: ui.encoding.value };
     if (method === 'password') reconnectParams.password = password;
     else if (keychainId) reconnectParams.keychainId = keychainId;
     else reconnectParams.privateKey = privateKey;
@@ -1902,6 +1921,7 @@ async function connect(): Promise<void> {
       const config: ConnectionConfig = {
         type: 'connect',
         host,
+        jumpHostId,
         port,
         username,
         authMethod: method,
@@ -2058,8 +2078,14 @@ function copySafeLink(): void {
   url.searchParams.set('hostname', normalizeHost(ui.host.value));
   url.searchParams.set('port', ui.port.value || '22');
   url.searchParams.set('username', ui.username.value.trim());
+  if (ui.jumpHost.value) url.searchParams.set('jumpHostId', ui.jumpHost.value);
   url.searchParams.set('term', ui.termType.value);
   if (ui.encoding.value !== 'utf-8') url.searchParams.set('encoding', ui.encoding.value);
+  // 内网主机名仅供前端预填，放在片段中，避免进入网关请求日志。
+  if (ui.jumpHost.value) {
+    url.hash = url.searchParams.toString();
+    url.search = '';
+  }
   void navigator.clipboard.writeText(url.toString()).then(
     () => toast(bilingual('连接链接已复制（不含凭据）。', 'Connection link copied (credentials excluded).')),
     () => toast(bilingual('无法访问剪贴板。', 'Could not access the clipboard.'), 'error'),
@@ -2094,6 +2120,7 @@ function applyURLParameters(): boolean {
     }
   }
   if (value('username')) ui.username.value = value('username')!;
+  if (value('jumpHostId')) fillJumpHosts(ui.jumpHost, profiles, value('jumpHostId')!);
   if (value('term')) ui.termType.value = value('term')!;
   if (value('encoding')) ui.encoding.value = value('encoding')!;
   if (value('fingerprint')) ui.fingerprint.value = value('fingerprint')!;
@@ -2108,6 +2135,9 @@ function applyWSSHOptions(options: WSSHOptions): void {
   historyPasswordLoadGeneration++;
   historyPasswordLoading = false;
   clearCredentials();
+  ui.profileId.value = '';
+  fillJumpHosts(ui.jumpHost, profiles, options.jumpHostId, undefined, currentLanguage === 'en');
+  ui.fingerprint.value = '';
   ui.host.value = options.host ?? options.hostname ?? ui.host.value;
   setPortValue(options.port ?? 22, 'wssh.connect()');
   ui.username.value = options.username?.trim() || 'root';
@@ -2183,9 +2213,11 @@ ui.password.addEventListener('input', () => {
   cancelHistoryPasswordLoad();
   passwordDirty = true;
 });
-for (const field of [ui.host, ui.port, ui.username]) {
+for (const field of [ui.host, ui.port, ui.username, ui.jumpHost]) {
   field.addEventListener('input', () => {
     cancelHistoryPasswordLoad();
+    ui.profileId.value = '';
+    ui.fingerprint.value = '';
     // Editing the target by hand changes which session the button acts on.
     renderConnectControl();
   });
@@ -2226,7 +2258,7 @@ ui.profileList.addEventListener('click', (clickEvent) => {
     clickEvent.stopPropagation();
     const id = deleteButton.dataset.deleteProfile;
     const target = profiles.find((profile) => profile.id === id);
-    if (target && pendingHistory?.target === passwordContext(target)) pendingHistory = null;
+    if (target && pendingHistory?.target === profileKey(target)) pendingHistory = null;
     void deleteProfile(id);
     return;
   }

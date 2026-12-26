@@ -26,6 +26,7 @@ Host: exact ID or unique name. Options:
                           get/put allow 1..86400; other commands allow 1..600
   --max-output <bytes>     Exec output limit, default 1048576, max 16777216
   --fingerprint <SHA256:…> Verify a known fingerprint
+  -J, --jump <host>        Use a saved direct jump host with a verified fingerprint
   --accept-new             Explicitly trust and pin a first-seen host key
   --force                  Allow get/put to replace an existing file
   --url <origin>           Override saved site (credentials remain origin-bound)
@@ -41,7 +42,7 @@ try {
   const parsed = parseArgs({ allowPositionals: true, options: {
     url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
-    'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
+    'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, jump: { type: 'string', short: 'J' },
   } });
   const options = parsed.values;
   json = options.json || false;
@@ -73,9 +74,9 @@ try {
         process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
       } else if (command === 'hosts') {
         const { hosts } = await client.request('/api/hosts');
-        process.stdout.write(`${JSON.stringify({ hosts: hosts.map(({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint }) => ({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint })) })}\n`);
+        process.stdout.write(`${JSON.stringify({ hosts: hosts.map(({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint, jumpHostId }) => ({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint, jumpHostId })) })}\n`);
       } else {
-        const host = await hostByName(client, args[0]);
+        const host = await hostByName(client, args[0], options.jump);
         if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
         const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
         if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }

@@ -44,7 +44,14 @@ export interface SSHConnectionConfig {
   mode?: 'forward' | 'exec' | 'sftp';
   command?: string;
   timeoutMs?: number;
+  jumpHostId?: string;
+  jumpFingerprint?: string;
+  jumpHosts?: SSHJumpHost[];
 }
+
+export type SSHJumpHost = Pick<SSHConnectionConfig,
+  'host' | 'port' | 'username' | 'authMethod' | 'password' | 'privateKey' | 'keychainId' | 'keyPassphrase'>
+  & { expectedFingerprint: string };
 
 export interface TerminalSize {
   cols: number;
@@ -99,6 +106,8 @@ export const SSH_MSG_CHANNEL_FAILURE = 100;
 
 const HOST_RE = /^(?=.{1,253}$)(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const HOST_ID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 export function normalizeTerminalSize(cols: unknown, rows: unknown): TerminalSize | null {
   if (typeof cols !== 'number' || typeof rows !== 'number' || !Number.isFinite(cols) || !Number.isFinite(rows)) {
@@ -125,6 +134,34 @@ function isValidHost(host: string): boolean {
 }
 
 export function parseConnectMessage(value: unknown): SSHConnectionConfig {
+  if (value && typeof value === 'object' && 'jumpHostId' in value) {
+    const { jumpHostId, jumpFingerprint, ...target } = value as Record<string, unknown>;
+    if (typeof jumpHostId !== 'string' || !HOST_ID_RE.test(jumpHostId)) throw new Error('Invalid SSH jump host ID');
+    if (jumpFingerprint !== undefined && (typeof jumpFingerprint !== 'string' || !FINGERPRINT_RE.test(jumpFingerprint))) {
+      throw new Error('Invalid jump host fingerprint');
+    }
+    // 只允许一种路由来源，不能混用已保存跳板和内联链。
+    return { ...parseEndpoint(target), jumpHostId, ...(jumpFingerprint ? { jumpFingerprint } : {}) };
+  }
+  if (!value || typeof value !== 'object' || !('jumpHosts' in value)) return parseEndpoint(value);
+  const { jumpHosts, ...target } = value;
+  // 限制嵌套加密和缓冲开销，跳板只接受认证参数，不接受工作台模式或递归链。
+  if (!Array.isArray(jumpHosts) || jumpHosts.length > 3) throw new Error('Invalid SSH jump hosts');
+  const config = parseEndpoint(target);
+  config.jumpHosts = jumpHosts.map((hop: unknown) => {
+    if (!hop || typeof hop !== 'object' || Array.isArray(hop)
+      || ['type', 'mode', 'command', 'timeoutMs', 'term', 'cols', 'rows'].some(key => key in hop)) {
+      throw new Error('Invalid SSH jump host');
+    }
+    const { host, port, username, authMethod, password, privateKey, keychainId, keyPassphrase, expectedFingerprint } =
+      parseEndpoint({ type: 'connect', ...hop });
+    if (!expectedFingerprint) throw new Error('SSH jump host fingerprint is required');
+    return { host, port, username, authMethod, password, privateKey, keychainId, keyPassphrase, expectedFingerprint };
+  });
+  return config;
+}
+
+function parseEndpoint(value: unknown): SSHConnectionConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid connect message');
   const raw = value as Record<string, unknown>;
   if (raw.type !== 'connect') throw new Error('The first message must be type "connect"');
@@ -144,7 +181,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   const password = typeof raw.password === 'string' ? raw.password : undefined;
   const privateKey = typeof raw.privateKey === 'string' ? raw.privateKey : undefined;
   const keychainId = raw.keychainId;
-  if (keychainId !== undefined && (typeof keychainId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(keychainId)
+  if (keychainId !== undefined && (typeof keychainId !== 'string' || !HOST_ID_RE.test(keychainId)
     || raw.authMethod !== 'publickey' || raw.privateKey !== undefined || raw.password !== undefined)) throw new Error('Invalid keychain reference');
   const keyPassphrase = typeof raw.keyPassphrase === 'string' ? raw.keyPassphrase : undefined;
   if (keyPassphrase !== undefined && (keyPassphrase.length < 1 || keyPassphrase.length > 1024)) throw new Error('Invalid private key passphrase');
@@ -152,7 +189,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (raw.authMethod === 'publickey' && !keychainId && (!privateKey || privateKey.length > 128 * 1024 || !privateKey.includes('BEGIN OPENSSH PRIVATE KEY') || password !== undefined)) throw new Error('An OpenSSH private key is required and must be the only credential');
   // 口令只有配上私钥（直传或密钥链引用）才有意义
   if (keyPassphrase !== undefined && raw.authMethod !== 'publickey') throw new Error('A private key passphrase requires public-key authentication');
-  if (raw.expectedFingerprint !== undefined && (typeof raw.expectedFingerprint !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(raw.expectedFingerprint))) throw new Error('Invalid host key fingerprint');
+  if (raw.expectedFingerprint !== undefined && (typeof raw.expectedFingerprint !== 'string' || !FINGERPRINT_RE.test(raw.expectedFingerprint))) throw new Error('Invalid host key fingerprint');
   const term = typeof raw.term === 'string' && /^[A-Za-z0-9._+-]{1,64}$/.test(raw.term) ? raw.term : 'xterm-256color';
 
   return {

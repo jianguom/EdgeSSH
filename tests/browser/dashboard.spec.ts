@@ -121,34 +121,81 @@ test('未选首页配色时沿用浅色终端偏好，手动选择后独立记�
   const body = page.locator('body');
   await expect(body).toHaveAttribute('data-dashboard-palette', 'white');
   await page.locator('#dashboard-theme').click();
+  await page.getByRole('menuitemradio', { name: '薄荷黑' }).click();
   await page.reload();
   await expect(body).toHaveAttribute('data-dashboard-palette', 'mint');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 });
 
-test('首页图标循环切换配色，暂停的地球也同步更新，刷新后保留选择', async ({ page }) => {
+test('首页配色按钮弹出色标菜单，支持手动切换、键盘操作与刷新持久化', async ({ page }) => {
   await dashboardFixture(page);
   const toggle = page.getByRole('button', { name: '切换首页配色' });
+  const menu = page.getByRole('menu', { name: '选择首页配色' });
   const canvas = page.locator('#host-globe canvas');
   const terminalTheme = await page.locator('html').getAttribute('data-theme');
   const background = () => page.locator('#dashboard').evaluate(el => getComputedStyle(el).backgroundColor);
   const globe = () => canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL());
+
   await expect(toggle).toHaveText('');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(menu).toBeHidden();
   await expect(canvas).toBeVisible();
   expect(await background()).toBe('rgb(8, 11, 16)');
+
+  // 弹出菜单展示全部 4 套配色与双色圆点标识，且不造成视口横向溢出。
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitemradio')).toHaveCount(4);
+  await expect(menu.getByRole('menuitemradio', { name: '薄荷黑' })).toHaveAttribute('aria-checked', 'true');
+  const swatches = await menu.locator('.palette-swatch').evaluateAll(nodes =>
+    nodes.map(node => getComputedStyle(node).backgroundImage));
+  expect(swatches.every(image => image.includes('linear-gradient'))).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  // 点击菜单外部收起且不改变当前配色。
+  await page.locator('#hosts-heading').click();
+  await expect(menu).toBeHidden();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  expect(await background()).toBe('rgb(8, 11, 16)');
+
+  // 暂停地球后手动切换到炭黑橙，地球颜色同步更新且仍保持暂停。
   await page.locator('#pause-globe').click();
   const before = await globe();
   await toggle.click();
+  await menu.getByRole('menuitemradio', { name: '炭黑橙' }).click();
+  await expect(menu).toBeHidden();
   expect(await background()).toBe('rgb(16, 16, 17)');
   expect(await globe()).not.toBe(before);
   await expect(page.locator('#pause-globe')).toHaveAttribute('aria-pressed', 'true');
+
+  // 直接跳选深海蓝并刷新，确认选中态与配色持久保留。
   await toggle.click();
+  await menu.getByRole('menuitemradio', { name: '深海蓝' }).click();
   await page.reload();
   await expect(toggle).toBeVisible();
   expect(await background()).toBe('rgb(9, 15, 30)');
-  await toggle.click();
+
+  // 键盘打开并按方向键切换到浅白橙，再按 Escape 验证关闭回焦。
+  await toggle.focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitemradio', { name: '深海蓝' })).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(menu.getByRole('menuitemradio', { name: '浅白橙' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(menu).toBeHidden();
   expect(await background()).toBe('rgb(250, 251, 253)');
+
   await toggle.click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(toggle).toBeFocused();
+
+  // 直接切回薄荷黑，终端自身明暗主题不受影响。
+  await toggle.click();
+  await menu.getByRole('menuitemradio', { name: '薄荷黑' }).click();
   expect(await background()).toBe('rgb(8, 11, 16)');
   expect(await page.locator('html').getAttribute('data-theme')).toBe(terminalTheme);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -203,6 +250,7 @@ for (const [palette, background, surface] of [
     }
 
     await toggle.click();
+    await page.getByRole('menuitemradio', { name: palette === 'mint' ? '炭黑橙' : '薄荷黑' }).click();
     await expect(dashboard).not.toHaveCSS('background-color', background);
     await page.locator('#quick-connect').click();
     await expect(page.locator('#connection-panel')).toHaveClass(/\bopen\b/);

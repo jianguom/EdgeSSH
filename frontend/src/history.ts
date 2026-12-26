@@ -16,8 +16,9 @@ export interface HistoryEntry {
   updatedAt: number;
 }
 
-export function historyKey(host: string, port: number, username: string): string {
-  return `${username}@${host.toLowerCase()}:${port}`;
+export function historyKey(host: string, port: number, username: string, jumpHostId?: string): string {
+  const address = `${username}@${host.toLowerCase()}:${port}`;
+  return jumpHostId ? JSON.stringify([jumpHostId, address]) : address;
 }
 
 export function historyLabel(host: string, port: number, username: string): string {

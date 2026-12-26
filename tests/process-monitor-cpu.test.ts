@@ -32,7 +32,8 @@ function fixture() {
   session.phase = 'ready';
   session.processWebSocket = {};
   session.sendProcessJson = (message: unknown) => messages.push(message);
-  session.sendEncrypted = async () => {};
+  session.client.phase = 'authenticated';
+  session.client.sendEncrypted = async () => {};
   return { session, messages };
 }
 

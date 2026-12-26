@@ -128,7 +128,7 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
     });
     await t.test('changed key is rejected even with accept-new', async () => {
       const config = JSON.parse(await readFile(environment.EDGESSH_CONFIG, 'utf8'));
-      config.knownHosts[`${origin}|127.0.0.1:${sshPort}`] = `SHA256:${'A'.repeat(43)}`;
+      config.knownHosts[`${origin}|${id}`] = `SHA256:${'A'.repeat(43)}`;
       await writeFile(environment.EDGESSH_CONFIG, JSON.stringify(config));
       const result = await cli('exec', 'fixture', '--json', '--accept-new', '--', 'true'); assert.equal(result.code, 1); assert.match(result.stderr, /Host key changed/);
     });

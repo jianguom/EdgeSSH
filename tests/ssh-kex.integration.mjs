@@ -141,7 +141,7 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
                 };
                 session = new SSHSession(ws, socket, config);
                 try {
-                  await session.start();
+                  await session.start().catch(error => { if (ws.readyState !== WebSocket.CLOSED) throw error; });
                   const code = await closed;
                   return Response.json({ code, messages });
                 } finally {
@@ -202,7 +202,7 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
         close() { connection.destroy(); },
       }, config);
       try {
-        await session.start();
+        await session.start().catch(error => { if (ws.readyState !== WebSocket.CLOSED) throw error; });
         const code = await closed.promise;
         return { code, messages };
       } finally {

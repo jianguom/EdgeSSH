@@ -1,4 +1,5 @@
-import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
+import { SSHChannel, type ChannelDataChunk } from './channel';
+import type { SSHDuplex } from './duplex';
 import {
   SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_OPEN_FAILURE, SSH_MSG_CHANNEL_DATA,
   SSH_MSG_CHANNEL_WINDOW_ADJUST, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_CLOSE,
@@ -10,10 +11,11 @@ interface Transport {
   remove(): void;
 }
 
-/** 每个 HTTP 请求单独使用 direct-tcpip，避免连接复用带来的响应串线。 */
-export class ForwardChannel {
+/** 将 direct-tcpip 的窗口、EOF 和关闭握手适配为下一层协议可用的字节流。 */
+export class SSHChannelStream implements SSHDuplex {
   readonly channel = new SSHChannel();
   readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<Uint8Array>;
   readonly opened: Promise<void>;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private resolveOpen!: () => void;
@@ -23,7 +25,7 @@ export class ForwardChannel {
   private ended = false;
   private timer: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly transport: Transport) {
+  constructor(private readonly transport: Transport, private readonly idleTimeoutMs?: number) {
     this.opened = new Promise((resolve, reject) => { this.resolveOpen = resolve; this.rejectOpen = reject; });
     // 读者未就绪时最多保留 SSH 的接收窗口，不把慢客户端的数据无限堆在 DO 内。
     this.readable = new ReadableStream({
@@ -31,13 +33,21 @@ export class ForwardChannel {
       pull: () => this.adjustWindow(),
       cancel: () => this.close(),
     }, { highWaterMark: 2 * 1024 * 1024, size: (chunk) => chunk.byteLength });
-    this.timer = setTimeout(() => this.abort(new Error('Forwarding channel timed out')), 15_000);
+    this.writable = new WritableStream({
+      write: (data) => this.write(data),
+      close: () => this.close(),
+      abort: () => this.close(),
+    });
+    this.timer = setTimeout(() => this.abort(new Error('SSH channel open timed out')), 15_000);
     void this.opened.catch(() => undefined);
   }
 
   private touch(): void {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.abort(new Error('Forwarding channel timed out')), 60_000);
+    // 交互式跳板由 SSH 保活检测，不能套用 HTTP 请求的闲置期限。
+    if (this.idleTimeoutMs && !this.failure) {
+      this.timer = setTimeout(() => this.abort(new Error('Forwarding channel timed out')), this.idleTimeoutMs);
+    }
   }
 
   async handle(type: number, payload: Uint8Array): Promise<void> {
@@ -108,7 +118,7 @@ export class ForwardChannel {
   }
 
   async close(): Promise<void> {
-    this.abort(new Error('Forwarding request finished'));
+    this.abort(new Error('SSH channel closed'));
     await this.sendClose();
   }
 }

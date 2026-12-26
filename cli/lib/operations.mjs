@@ -3,24 +3,42 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { loadConfig, saveConfig } from './config.mjs';
 
-export async function hostByName(client, selector) {
-  const { hosts } = await client.request('/api/hosts');
+function selectHost(hosts, selector) {
   const exact = hosts.find(host => host.id === selector);
   const matches = exact ? [exact] : hosts.filter(host => host.name === selector);
   if (matches.length !== 1) throw new Error(matches.length ? 'Host name is ambiguous; use its ID' : `Host not found: ${selector}`);
   return matches[0];
 }
+export async function hostByName(client, selector, override) {
+  const { hosts } = await client.request('/api/hosts');
+  const host = selectHost(hosts, selector);
+  const jump = override !== undefined ? selectHost(hosts, override) : hosts.find(item => item.id === host.jumpHostId);
+  if (!jump && host.jumpHostId) throw new Error('Saved jump host not found');
+  if (jump && (jump.id === host.id || jump.jumpHostId || !jump.fingerprint)) {
+    throw new Error('Choose a different direct jump host with a verified fingerprint');
+  }
+  return { ...host, jump };
+}
 export async function connect(client, host, options, mode, command) {
-  const key = `${client.origin}|${host.host}:${host.port}`;
+  const jump = host.jump;
+  if (host.jumpHostId && !jump) throw new Error('Missing jump host');
+  // 临时改道可能到达另一套内网，不能沿用或覆盖原主机的指纹。
+  const override = jump?.id !== host.jumpHostId;
+  const key = `${client.origin}|${host.id}` + (override ? `|via:${jump.id}` : '');
   const config = await loadConfig();
-  const pinned = options.fingerprint || config.knownHosts?.[key] || host.fingerprint || undefined;
-  const credential = await client.request(`/api/hosts/${host.id}/credentials`, {});
+  const pinned = options.fingerprint || config.knownHosts?.[key] || (!override && host.fingerprint) || undefined;
+  const jumpKey = jump && `${client.origin}|${jump.id}`;
+  if (jump && config.knownHosts?.[jumpKey] && config.knownHosts[jumpKey] !== jump.fingerprint) {
+    throw new Error(`Jump host key changed for ${jump.name}`);
+  }
+  const credential = await client.request(`/api/hosts/${host.id}/credentials`, { jumpHostId: host.jumpHostId });
   const ticket = await client.request('/api/session', {});
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
     type: 'connect', host: host.host, port: host.port, username: host.username, authMethod: host.authMethod,
     ...credential, cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
     term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
+    jumpHostId: jump?.id, jumpFingerprint: jump?.fingerprint,
     ...(mode ? { mode } : {}), ...(command ? { command } : {}), timeoutMs: options.timeout * 1000,
   });
   const trust = async message => {
@@ -31,6 +49,7 @@ export async function connect(client, host, options, mode, command) {
     // Never store SSH passwords, keys or Access tokens in this config.
     const current = await loadConfig();
     current.knownHosts = { ...current.knownHosts, [key]: message.fingerprint };
+    if (jump) current.knownHosts[jumpKey] = jump.fingerprint;
     await saveConfig(current);
   };
   await channel.until('ready', trust);

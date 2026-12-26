@@ -337,7 +337,7 @@ export class ForwardPage {
     this.busy = true; this.render(); this.message('正在获取连接授权…');
     this.deadline = setTimeout(() => this.stop('连接超时，请检查主机后重试。'), 60_000);
     try {
-      const credentials = await hostCredentials(host.id);
+      const credentials = await hostCredentials(host.id, host.jumpHostId);
       if (generation !== this.generation) return;
       const ticket = await api<{ ticket: string; sessionId: string }>('/api/session', 'POST', {});
       if (generation !== this.generation) return;
@@ -351,6 +351,7 @@ export class ForwardPage {
         if (generation !== this.generation) return;
         socket.send(JSON.stringify({
           type: 'connect', mode: 'forward', host: host.host, port: host.port,
+          jumpHostId: host.jumpHostId,
           username: host.username, authMethod: host.authMethod, ...credentials,
           ...(host.fingerprint ? { expectedFingerprint: host.fingerprint } : {}),
         }));

@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <a href="https://trendshift.io/repositories/263663?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-263663" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/263663/daily?language=TypeScript" alt="aozorae/EdgeSSH | Trendshift" width="250" height="55"/></a>
+</p>
+
 # EdgeSSH · 开源 WebSSH 工作台
 
 <p><strong>浏览器里的 SSH 终端与 SFTP 文件管理，运行在你自己的 Cloudflare 上。</strong></p>
@@ -281,7 +285,7 @@ journalctl -xe
 
 ### 🌍 服务器,也可以从地球上看
 
-EdgeSSH 会根据服务器的公网 IP,估算出大致地理位置,并画在 Dashboard 的地球上。
+EdgeSSH 会根据直连服务器的公网 IP 估算大致地理位置，并画在 Dashboard 的地球上。经跳板访问的目标不查询位置。
 
 点一下主机,就能从地图直接跳进对应的服务器。
 
@@ -313,7 +317,15 @@ EdgeSSH 会根据服务器的公网 IP,估算出大致地理位置,并画在 Das
 
 **VPS · Cloud VM · NAS · Home Server · Development Machine**
 
-只要它能通过公网 SSH 访问,就可以加入 EdgeSSH。
+可以直接添加公网 SSH 主机，也可以通过一台公网跳板访问内网主机。
+
+### 通过跳板机访问内网（ProxyJump）
+
+1. 保存一台可公网直连的 SSH 主机，连接时核对并记住它的指纹。该主机的 SSH 服务需允许向目标地址和端口打开 `direct-tcpip` 通道。
+2. 添加或编辑目标主机，在「跳板机（ProxyJump）」中选择它。目标地址可以填 `192.168.1.10` 或只有跳板机能解析的域名，用户名和凭据填写目标机自己的。
+3. 连接时单独核对目标指纹。总览会显示所经跳板，终端、文件管理、进程面板和 HTTP 预览共用这一配置。临时连接也可选择跳板。
+
+两层 SSH 在同一个 Durable Object 内运行，只建立一个出站 TCP 连接。跳板通道随 SSH 会话保持，HTTP 预览仍只访问目标机的 `127.0.0.1`，空闲 60 秒关闭。两层加解密会增加大文件传输开销，任一层主动发起 Rekey 都会中断当前会话。
 
 ---
 
@@ -451,7 +463,7 @@ EdgeSSH 不开放注册,也没有多租户的数据隔离逻辑。
 
 ### SSRF Protection
 
-连接目标必须解析到允许访问的公网地址,并且会在建立连接前检查解析结果。
+直连主机和公网跳板在建连前校验并固定公网地址。经跳板访问的目标由最后一台跳板解析，Worker 不向公共 DNS 或定位服务提交该目标。请在跳板机上限制允许转发的目标和端口。
 
 ---
 
@@ -554,11 +566,13 @@ Random Encryption Key
 | HTTP Port Forward | ✅ |
 | Multiple Admins | ❌ |
 | SCP | ❌ |
-| ProxyJump | ❌ |
+| SSH 跳板 | ✅ 网页与 CLI 支持一台跳板机加一台目标机 |
 | SSH Agent | ❌ |
 | Encrypted Private Keys | 暂不支持 |
 
 单一管理员工作区,最多可以保存 **200 台主机**。
+
+WebSocket 的 `connect` 首帧可传 `jumpHostId` 引用本工作区已保存的直连主机，另可传 `jumpFingerprint` 核对本地记录。读取跳板目标的 `/credentials` 时，JSON 请求体需带上已保存的 `jumpHostId`。原有内联 `jumpHosts` 数组仍支持最多 3 台公网跳板，每项需提供认证参数和预先核实的 `expectedFingerprint`，不能与 ID 混用。两者都省略时直连。跳板指纹不符时立即停止，只有最终目标会触发交互式指纹确认和 `ready`。
 
 SFTP 单文件上传上限为 **2 GiB**（网页与 CLI 均按 64 KiB 分块、最多 512 KiB 在途），下载上限仍为 **64 MiB**。上传不支持断点续传；大文件传输期间请保持连接。
 
